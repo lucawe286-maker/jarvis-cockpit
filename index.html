@@ -1,0 +1,173 @@
+<!doctype html>
+<!-- Jarvis Cockpit — statisches Dashboard, gehostet auf GitHub Pages (public).
+     Enthält bewusst KEINE Daten und keine persönlichen Angaben: alles lädt der
+     Browser nach Login via supabase-js; Zugriff schützen Supabase Auth + RLS.
+     Der Anon-Key ist öffentlich by design (role=anon sieht durch RLS nichts).
+     Deploy: .claude/deploy_cockpit.ps1 im Lehrer-Workspace. -->
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Jarvis Cockpit</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@12/marked.min.js"></script>
+<style>
+:root { --bg:#f5f6f8; --card:#fff; --fg:#1a1c20; --dim:#6b7280; --line:#e5e7eb;
+        --accent:#2563eb; --warn:#b45309; --over:#dc2626; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#111318; --card:#1c1f26; --fg:#e7e9ee; --dim:#9aa1ad;
+          --line:#2a2e37; --accent:#60a5fa; --warn:#fbbf24; --over:#f87171; }
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--fg);
+       font-family:-apple-system,"Segoe UI",Roboto,sans-serif; }
+header { display:flex; align-items:center; gap:.75rem; padding:.9rem 1rem;
+         border-bottom:1px solid var(--line); }
+header h1 { font-size:1.1rem; margin:0; flex:1; }
+#stand { color:var(--dim); font-size:.75rem; }
+main { max-width:640px; margin:0 auto; padding:1rem; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px;
+        padding:1rem; margin-bottom:1rem; }
+.card h2 { font-size:.95rem; margin:0 0 .6rem; }
+table { width:100%; border-collapse:collapse; font-size:.85rem; }
+th,td { text-align:left; padding:.3rem .4rem; border-bottom:1px solid var(--line); }
+tr:last-child td { border-bottom:none; }
+.warn-row td { color:var(--warn); font-weight:600; }
+ul { margin:0; padding-left:1.1rem; }
+li { margin:.3rem 0; font-size:.9rem; }
+li.over { color:var(--over); font-weight:600; }
+li.soon { color:var(--warn); font-weight:600; }
+.badge { font-size:.75rem; color:var(--dim); }
+.dim { color:var(--dim); font-size:.8rem; }
+input,button { font:inherit; padding:.6rem .8rem; border-radius:8px;
+               border:1px solid var(--line); width:100%; margin-bottom:.6rem;
+               background:var(--bg); color:var(--fg); }
+button { background:var(--accent); color:#fff; border:none; cursor:pointer; }
+#logout { width:auto; padding:.35rem .7rem; font-size:.8rem;
+          background:transparent; color:var(--dim); border:1px solid var(--line); }
+.md table { display:block; overflow-x:auto; }
+p.warn { color:var(--over); font-size:.85rem; }
+</style>
+</head>
+<body>
+<header><h1>🎓 Jarvis Cockpit</h1><div id="stand"></div>
+<button id="logout" hidden>Abmelden</button></header>
+<main id="login-view">
+  <form id="login-form" class="card">
+    <h2>Anmelden</h2>
+    <input type="email" id="email" placeholder="E-Mail" autocomplete="username">
+    <input type="password" id="password" placeholder="Passwort" autocomplete="current-password">
+    <button type="submit">Login</button>
+    <p id="login-msg" class="warn"></p>
+  </form>
+</main>
+<main id="app-view" hidden>
+  <section class="card"><h2>🕐 Heute</h2><div id="heute"></div></section>
+  <section class="card"><h2>📆 Nächster Schultag</h2><div id="morgen"></div></section>
+  <section class="card"><h2>✅ Aufgaben</h2><div id="aufgaben"></div></section>
+  <section class="card"><h2>📋 Letztes Briefing</h2><div id="briefing" class="md"></div></section>
+</main>
+<script>
+var SUPABASE_URL = "https://ozqfbrykiguxirhzsfwo.supabase.co";
+var SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im96cWZicnlraWd1eGlyaHpzZndvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODM0NDA4MDAsImV4cCI6MjA5OTAxNjgwMH0.X_fVic6V5dqVM1A_NyznGGXsdT_BnkfccUQjqX3QjmQ";
+var db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+function el(id) { return document.getElementById(id); }
+function esc(t) { var d = document.createElement("div");
+  d.textContent = t == null ? "" : t; return d.innerHTML; }
+function isoHeute() { return new Date().toLocaleDateString("sv"); }
+function datumDe(iso) { return new Date(iso + "T12:00:00").toLocaleDateString("de-DE",
+  { weekday: "short", day: "2-digit", month: "2-digit" }); }
+
+function zeigeApp(an) {
+  el("login-view").hidden = an;
+  el("app-view").hidden = !an;
+  el("logout").hidden = !an;
+}
+
+function tabelle(zeilen) {
+  if (!zeilen.length) return "";
+  var h = "<table><tr><th>Zeit</th><th>Fach</th><th>Klasse</th><th>Raum</th></tr>";
+  zeilen.forEach(function (t) {
+    h += "<tr" + (t.hinweis ? " class='warn-row'" : "") + "><td>" +
+      esc(t.beginn.slice(0, 5)) + "</td><td>" + esc(t.fach) +
+      (t.hinweis ? " ⚠️ " + esc(t.hinweis) : "") + "</td><td>" +
+      esc(t.klassen) + "</td><td>" + esc(t.raum) + "</td></tr>";
+  });
+  return h + "</table>";
+}
+
+function aufgabenListe(rows, heute) {
+  var offen = rows.filter(function (a) { return !a.wiederkehrend; });
+  offen.sort(function (a, b) {
+    return (a.deadline || "9999").localeCompare(b.deadline || "9999"); });
+  if (!offen.length) return "<p>Alles erledigt. 🎉</p>";
+  var in2 = new Date(); in2.setDate(in2.getDate() + 2);
+  var bald = in2.toLocaleDateString("sv");
+  var h = "<ul>";
+  offen.forEach(function (a) {
+    var cls = "";
+    if (a.deadline && a.deadline < heute) cls = "over";
+    else if (a.deadline && a.deadline <= bald) cls = "soon";
+    h += "<li class='" + cls + "'>" + esc(a.text) +
+      (a.deadline ? " <span class='badge'>" + datumDe(a.deadline) + "</span>" : "") +
+      (a.tags && a.tags.length
+        ? " <span class='dim'>#" + a.tags.map(esc).join(" #") + "</span>" : "") +
+      "</li>";
+  });
+  return h + "</ul>";
+}
+
+async function laden() {
+  var heute = isoHeute();
+  var termine = (await db.from("termine_cache").select("*")
+    .order("datum").order("beginn")).data || [];
+  var aufgaben = (await db.from("aufgaben").select("*")
+    .eq("erledigt", false)).data || [];
+  var briefing = (await db.from("briefings").select("*")
+    .order("datum", { ascending: false }).limit(1)).data || [];
+  var meta = (await db.from("sync_meta").select("*")).data || [];
+
+  el("heute").innerHTML =
+    tabelle(termine.filter(function (t) { return t.datum === heute; })) ||
+    "<p>Kein Unterricht heute.</p>";
+  var kommend = termine.filter(function (t) { return t.datum > heute; });
+  var naechster = kommend.length ? kommend[0].datum : null;
+  el("morgen").innerHTML = naechster
+    ? "<p class='dim'>" + datumDe(naechster) + "</p>" +
+      tabelle(kommend.filter(function (t) { return t.datum === naechster; }))
+    : "<p>Nichts im 14-Tage-Fenster.</p>";
+  el("aufgaben").innerHTML = aufgabenListe(aufgaben, heute);
+  el("briefing").innerHTML = briefing.length
+    ? window.marked.parse(briefing[0].inhalt_md)
+    : "<p>Noch kein Briefing.</p>";
+  el("stand").textContent = meta.length
+    ? "Stand: " + new Date(meta[0].letzter_sync).toLocaleString("de-DE",
+        { dateStyle: "short", timeStyle: "short" })
+    : "";
+}
+
+el("login-form").addEventListener("submit", async function (e) {
+  e.preventDefault();
+  el("login-msg").textContent = "";
+  var res = await db.auth.signInWithPassword(
+    { email: el("email").value, password: el("password").value });
+  if (res.error) {
+    el("login-msg").textContent = "Login fehlgeschlagen: " + res.error.message;
+    return;
+  }
+  zeigeApp(true); laden();
+});
+el("logout").addEventListener("click", async function () {
+  await db.auth.signOut(); zeigeApp(false);
+});
+db.auth.getSession().then(function (s) {
+  if (s.data.session) { zeigeApp(true); laden(); } else { zeigeApp(false); }
+});
+document.addEventListener("visibilitychange", function () {
+  if (!document.hidden && !el("app-view").hidden) laden();
+});
+</script>
+</body>
+</html>
